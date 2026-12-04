@@ -1,327 +1,381 @@
-# BMS Monitor (Modbus RTU): behaviour specification and React replica
+# BMS Monitor (Modbus RTU)
 
-This document describes in full how the original C# Windows Forms app in `../Fixed Final Trial GUI/` works, so that the React app in this folder can reproduce it exactly. It covers architecture, UI layout, the Modbus protocol, timing, state machines, every log message, and how each part maps to the React code.
-
-The C# source is the reference. If this document and `Form1.cs` disagree, `Form1.cs` wins: fix this document.
+A browser-based **Modbus RTU master** for a battery management system (BMS), built with **React 19, TypeScript, Vite and Tailwind CSS**. It talks to the BMS through a USB-to-RS485 (or other serial) adapter using the **Web Serial API**, shows the voltage and status of 16 cells, and logs all serial traffic in a terminal view.
 
 ---
 
 ## Contents
 
-1. [What the app does](#1-what-the-app-does)
-2. [Source application at a glance](#2-source-application-at-a-glance)
-3. [Architecture](#3-architecture)
-4. [User interface](#4-user-interface)
-5. [Port configuration workflow](#5-port-configuration-workflow)
-6. [Modbus RTU protocol](#6-modbus-rtu-protocol)
-7. [Polling engine (the timer tick)](#7-polling-engine-the-timer-tick)
-8. [Receiving and frame splitting](#8-receiving-and-frame-splitting)
-9. [Frame handling](#9-frame-handling)
-10. [Cell display logic](#10-cell-display-logic)
-11. [Pack detection](#11-pack-detection)
+1. [Features](#1-features)
+2. [Tech stack](#2-tech-stack)
+3. [Getting started](#3-getting-started)
+4. [Using the app](#4-using-the-app)
+5. [Project structure](#5-project-structure)
+6. [Architecture](#6-architecture)
+7. [Components](#7-components)
+8. [Core library](#8-core-library)
+9. [Modbus RTU protocol](#9-modbus-rtu-protocol)
+10. [Polling engine](#10-polling-engine)
+11. [Cell display](#11-cell-display)
 12. [Terminal log](#12-terminal-log)
-13. [Constants reference](#13-constants-reference)
-14. [Edge cases and quirks to reproduce](#14-edge-cases-and-quirks-to-reproduce)
-15. [Worked examples](#15-worked-examples)
-16. [Troubleshooting with real hardware](#16-troubleshooting-with-real-hardware)
-17. [Setup: original C# app](#17-setup-original-c-app)
-18. [Setup: React app](#18-setup-react-app)
-19. [C# to React mapping](#19-c-to-react-mapping)
-20. [Differences forced by the browser](#20-differences-forced-by-the-browser)
-21. [Replication checklist](#21-replication-checklist)
+13. [Configuration constants](#13-configuration-constants)
+14. [Testing](#14-testing)
+15. [Browser support and limitations](#15-browser-support-and-limitations)
+16. [Troubleshooting](#16-troubleshooting)
 
 ---
 
-## 1. What the app does
+## 1. Features
 
-BMS Monitor is a **Modbus RTU master** for a battery management system (BMS) connected through a serial or USB-to-RS485 adapter. It:
-
-- opens a serial port with user-chosen baud rate, data bits, stop bits and parity;
-- polls ten slave addresses (0x11 to 0x1A) in turn with *Read Input Registers* (function 0x04), one transaction at a time, with a 500 ms response timeout;
-- checks the CRC of every reply and splits replies by their expected length, not by timing;
-- decodes slave 0x11's reply into the voltage, fault state and balancing state of 16 cells and shows them with colour coding;
-- notices when the pack first answers and when it goes silent;
-- logs every transmitted and received frame, decoded register values, timeouts and errors, with timestamps, in a terminal tab.
-
----
-
-## 2. Source application at a glance
-
-| Item | Value |
-|---|---|
-| Location | `../Fixed Final Trial GUI/Final Trial GUI/WinFormsApp1/` |
-| Type | Windows Forms desktop app (`OutputType` `WinExe`) |
-| Framework | .NET 9 (`net9.0-windows`), C# with nullable reference types and implicit usings |
-| NuGet dependency | `System.IO.Ports` 9.0.9 (the only one) |
-| Window title | `BMS Monitor (Modbus RTU)` |
-| Forms | One: `Form1` |
-
-### Files
-
-| File | Purpose |
-|---|---|
-| `WinFormsApp1.sln` | Visual Studio solution |
-| `WinFormsApp1/Program.cs` | Entry point: `ApplicationConfiguration.Initialize()` then `Application.Run(new Form1())` |
-| `WinFormsApp1/Form1.cs` | All behaviour: port handling, Modbus master, frame parsing, cell display, logging (about 560 lines) |
-| `WinFormsApp1/Form1.Designer.cs` | Designer-generated control tree and pixel layout |
-| `WinFormsApp1/Form1.resx` | Default resource file; holds nothing but the `timer1` tray location |
-| `WinFormsApp1/WinFormsApp1.csproj` | Project file |
-| `../README.md` | Short user README for the desktop app |
-| `../screenshots/home-ui.png` | Screenshot of the ONLINE DATA tab |
-| `../sample-responses/terminal-log-2026-12-03.png` | TERMINAL tab captured against real hardware with the wrong parity |
+- Opens a serial port with user-chosen baud rate, data bits, stop bits and parity.
+- Polls ten slave addresses (0x11 to 0x1A) in turn with *Read Input Registers* (function 0x04), one transaction at a time, with a 500 ms response timeout.
+- Checks the CRC-16 of every reply and splits the incoming byte stream into frames by expected length.
+- Decodes slave 0x11's reply into the voltage, over/under-voltage fault and balancing state of 16 cells, shown with colour coding.
+- Detects when the battery pack first answers and when it goes silent for 12 s.
+- Logs every transmitted and received frame, decoded register values, timeouts and errors with millisecond timestamps.
+- Classic Windows desktop look (Segoe UI and Consolas fonts, system grey, sunken text boxes) built entirely with Tailwind CSS.
 
 ---
 
-## 3. Architecture
+## 2. Tech stack
 
-Everything lives in one class, `Form1`. Inside it are five logical layers:
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│ UI (Form1.Designer.cs)                                              │
-│  TabControl ─ ONLINE DATA: Port Configuration + Online Parameters   │
-│             └ TERMINAL:    log text box                             │
-└──────────────┬────────────────────────────────▲─────────────────────┘
-               │ button clicks                  │ cell text/colours, log lines
-┌──────────────▼────────────────────────────────┴─────────────────────┐
-│ Port management      RefreshPorts / OpenPort / ClosePort            │
-│                      UpdateConnectionUi                             │
-├─────────────────────────────────────────────────────────────────────┤
-│ Polling engine       Timer1_Tick (every 50 ms, UI thread)           │
-│ (Modbus master)      SendReadRequest, pending request, timeouts     │
-├─────────────────────────────────────────────────────────────────────┤
-│ Receive path         SerialPort_DataReceived (serial thread)        │
-│                      rxBuffer + ExtractFrames, guarded by rxLock    │
-│                      → BeginInvoke → HandleFrame (UI thread)        │
-├─────────────────────────────────────────────────────────────────────┤
-│ Decoding / display   HandleFrame, ApplyBmsRegisters, ShowNoPack     │
-├─────────────────────────────────────────────────────────────────────┤
-│ Helpers              Log, Hex, ExceptionName, ComputeCRC16,         │
-│                      CheckModbusCRC                                 │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### Threading model
-
-There are two threads:
-
-| Thread | Runs | Touches |
+| Package | Version | Role |
 |---|---|---|
-| **UI thread** | Button handlers, `Timer1_Tick`, `HandleFrame`, `ApplyBmsRegisters`, `Log` | All controls; Modbus master state (`pending`, `pollIndex`, `nextPollAt`, `lastBmsResponseAt`, `packDetected`) |
-| **Serial thread** (`SerialPort.DataReceived`) | Reads available bytes, appends them to `rxBuffer`, cuts out complete valid frames | Only `rxBuffer`, `lastRxAt`, `rxBadReason`, all under `rxLock` |
+| `react`, `react-dom` | 19 | UI library |
+| `typescript` | 5.9 | Static typing; `tsc -b` runs as part of the build |
+| `vite` | 8 | Dev server and production bundler |
+| `@vitejs/plugin-react` | 6 | React support for Vite (JSX, Fast Refresh) |
+| `tailwindcss`, `@tailwindcss/vite` | 4 | Utility-first styling, wired in as a Vite plugin |
+| `@types/w3c-web-serial` | 1 | Type definitions for the Web Serial API |
+| `@types/react`, `@types/react-dom`, `@types/node` | — | Type definitions |
+| `vitest` | 5 | Unit and integration tests |
 
-Complete frames are handed to the UI thread with `BeginInvoke` (in `PostToUi`), which is skipped if the form is disposed, disposing, or has no handle.
+Only `react` and `react-dom` are runtime dependencies. Everything else is a dev dependency.
 
-In the browser there is one thread, so the lock disappears. The ordering still matters: bytes are buffered and frames cut as data arrives, and frame handling and timer ticks run as separate event-loop tasks.
+### Vite configuration
 
-### State
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
-| Field | Type | Meaning |
-|---|---|---|
-| `serialPort` | `SerialPort` | The port. `ReadTimeout` = `WriteTimeout` = 500 ms |
-| `rxBuffer` | `List<byte>` | Received bytes not yet consumed as a frame |
-| `lastRxAt` | `long` (ms) | `Environment.TickCount64` when the last chunk arrived |
-| `rxBadReason` | `string?` | Set once the buffer front cannot be a valid frame (`"unsupported function 0xNN"` or `"CRC FAIL"`). While set, extraction stops |
-| `pending` | `PendingRequest?` | The outstanding request: `(SlaveId, Start, Count, SentAt)`. `null` means idle |
-| `pollIndex` | `int` | Next index into `PollSequence` (wraps) |
-| `nextPollAt` | `long` (ms) | Earliest time the next request may be sent |
-| `lastBmsResponseAt` | `long` (ms) | When slave 0x11 last delivered a usable cell block |
-| `packDetected` | `bool` | Whether the pack is currently considered present |
-| `cellBoxes[16]`, `lampBoxes[16]` | `TextBox[]` | Cell value boxes and balancing lamps, index 0 = cell 1 |
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+});
+```
 
-All times come from a monotonic millisecond clock (`Environment.TickCount64`). Use `performance.now()` in the browser, not `Date.now()`. Only the log timestamp uses wall-clock time.
+### Tailwind theme
+
+`src/index.css` imports Tailwind and defines the theme tokens used across the components:
+
+```css
+@import "tailwindcss";
+
+@theme {
+  --font-ui: "Segoe UI", "Segoe UI Variable", system-ui, -apple-system, sans-serif;
+  --font-mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+  --color-control: #f0f0f0;     /* window background */
+  --color-win-border: #dcdcdc;
+  --color-win-gray: #a0a0a0;
+  --color-win-accent: #0078d4;
+}
+```
+
+These become utilities such as `font-ui`, `font-mono`, `bg-control` and `border-win-border`.
 
 ---
 
-## 4. User interface
+## 3. Getting started
 
-Reference: `../screenshots/home-ui.png`. The screenshot was taken at a display scale above 100 %, so rows look further apart and the window is clipped. The coordinates below are the designer values at 100 % (96 DPI).
+### Requirements
 
-### Global
+- **Node.js 20+** and npm
+- **Google Chrome or Microsoft Edge** on desktop (Web Serial is not available in Firefox or Safari)
+- A secure context: `http://localhost` during development, or HTTPS in production
+- A USB-to-RS485 (or serial) adapter connected to the BMS
 
-- Default WinForms font: **Segoe UI 9 pt** (`AutoScaleMode.Font`, `AutoScaleDimensions` 7×15).
-- Form `ClientSize`: **1517 × 881** px. Window title `BMS Monitor (Modbus RTU)`.
-- Standard Windows visual styles: grey `Control` background, light system buttons and combo boxes.
+### Install and run
 
-### Control tree
-
-```
-Form1  (client 1517×881)
-└── tabControl1  @ (0,0)  1517×869, anchored to all four sides
-    ├── tabPage1 "ONLINE DATA"  @ (4,24) 1509×841, padding 3
-    │   ├── groupBox1 "Port Configuration"   @ (8,15)   339×339
-    │   └── groupBox2 "Online Parameters "   @ (353,15) 1148×820
-    └── tabPage2 "TERMINAL"     @ (4,24) 1509×841, padding 3
-        ├── label1 "SEND & RECEIVE DATA "    @ (71,8)
-        └── ReceiveBox1 (log)                @ (6,27)   1497×808, anchored to all four sides
+```bash
+git clone https://github.com/kdkaushikdalvi/Modbus-ReactApp.git
+cd Modbus-ReactApp
+npm install
+npm run dev        # http://localhost:5173
 ```
 
-All coordinates are relative to the parent control.
+### Scripts
 
-### Tab 1: ONLINE DATA, "Port Configuration" group (groupBox1)
-
-| Control | Kind | Location | Size | Content |
-|---|---|---|---|---|
-| label2 | Label | (44, 30) | auto | `COM Port` |
-| label3 | Label | (44, 70) | auto | `Baud Rate` |
-| label4 | Label | (44, 110) | auto | `Data Bits ` (trailing space) |
-| label7 | Label | (44, 150) | auto | `Stop Bits ` (trailing space) |
-| label6 | Label | (44, 190) | auto | `Parity Bits` |
-| cmbPort | ComboBox (DropDownList) | (153, 22) | 121×23 | Filled by **Refresh** |
-| cmbBaud | ComboBox (DropDownList) | (153, 62) | 121×23 | `4800 9600 19200 38400 57600 115200 230400 460800 921600`, default **9600** |
-| cmbDataBits | ComboBox (DropDownList) | (153, 102) | 121×23 | `8` only, default **8** |
-| cmbStopBits | ComboBox (DropDownList) | (153, 142) | 121×23 | `One Two`, default **One** |
-| cmbParity | ComboBox (DropDownList) | (153, 182) | 121×23 | `None Even Odd`, default **None** |
-| btnRefresh | Button | (25, 270) | 75×23 | `Refresh` |
-| btnOpen | Button | (127, 270) | 75×23 | `Open` |
-| btnClose | Button | (230, 270) | 75×23 | `Close` |
-
-`DropDownList` means the user can only pick from the list; no free text.
-
-> The screenshot shows parity `Even` and port `COM5`. It is older than the "fixed response" commit, which changed the default parity to **None** (see section 16).
-
-### Tab 1: ONLINE DATA, "Online Parameters " group (groupBox2)
-
-Sixteen identical rows, one per cell. Row *n* (1 to 16) has vertical offset `dy = 50 × (n − 1)`:
-
-| Element | Kind | Location | Size | Content |
-|---|---|---|---|---|
-| Voltage label | Label | (45, 38 + dy) | auto | `Cell n voltage (mV)` |
-| Value box (`Cell_n_value`) | TextBox, read-only, not a tab stop | (192, 30 + dy) | 100×23 | Voltage in mV, or `N/A` |
-| Balancing lamp (`Lampn`) | TextBox, read-only, not a tab stop, always empty | (408, 32 + dy) | 17×23 | Shows status by background colour only |
-| Lamp label | Label | (449, 38 + dy) | auto | `Cell n Bal status` (cell 1's label has a trailing space) |
-
-Row 16's value box ends at y = 803, inside the group's 820 px height. The group does not scroll.
-
-Text boxes have the standard sunken single-line border. Their background colour is set in code (section 10), which overrides the grey that read-only text boxes normally get.
-
-### Tab 2: TERMINAL
-
-| Control | Details |
+| Command | What it does |
 |---|---|
-| label1 | Text `SEND & RECEIVE DATA `. WinForms treats `&` as a mnemonic prefix, so the label **renders as `SEND _RECEIVE DATA`** (the space after `&` is underlined). See `../sample-responses/terminal-log-2026-12-03.png` |
-| ReceiveBox1 | Multiline, read-only TextBox; **Consolas 9 pt**; vertical scrollbar only; **no word wrap** (long lines scroll horizontally); grows with the window |
+| `npm run dev` | Starts the Vite dev server with hot module replacement |
+| `npm run build` | Type-checks with `tsc -b`, then builds to `dist/` |
+| `npm run preview` | Serves the production build locally |
+| `npm test` | Runs the Vitest suite once |
 
-Each new line is appended at the end and the box scrolls to show it (`TextBox.AppendText` behaviour).
+### Deploying
 
-### Resizing
+`npm run build` produces a static site in `dist/`. Host it on any static server **over HTTPS**, or Web Serial will be unavailable.
 
-Only `tabControl1` and `ReceiveBox1` are anchored to all four sides, so they grow and shrink with the window. Everything else has a fixed position.
+---
 
-### Enabled and disabled states (`UpdateConnectionUi`)
+## 4. Using the app
+
+1. Press **Refresh**. The browser shows its serial-port picker: choose the adapter. Ports you have already allowed are listed automatically on later visits.
+2. Choose the serial settings. Defaults: **9600** baud, **8** data bits, **One** stop bit, **None** parity (8N1).
+3. Press **Open**. Polling starts immediately.
+4. The **ONLINE DATA** tab shows the 16 cells. The **TERMINAL** tab shows the traffic.
+5. Press **Close** to stop polling and release the port.
+
+### Controls
+
+| Control | Options | Default |
+|---|---|---|
+| COM Port | Ports allowed in the browser, named `PORT1 (USB vid:pid)` etc. | First port |
+| Baud Rate | 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600 | 9600 |
+| Data Bits | 8 | 8 |
+| Stop Bits | One, Two | One |
+| Parity Bits | None, Even, Odd | None |
 
 | Control | Port closed | Port open |
 |---|---|---|
-| Refresh | enabled | disabled |
-| Open | enabled | disabled |
-| Close | **disabled** | enabled |
-| All five combo boxes | enabled | disabled |
+| Refresh, Open, all drop-downs | enabled | disabled |
+| Close | disabled | enabled |
 
-Disabled controls get the standard greyed-out look, as in the screenshot.
+Settings are locked while the port is open and take effect on the next **Open**.
 
----
+### Dialogs
 
-## 5. Port configuration workflow
+| Situation | Title | Message |
+|---|---|---|
+| Open with no port selected | `Open port` | `Select a COM port first (press Refresh if the list is empty).` (warning) |
+| Port fails to open | `Open port` | `Could not open {port}:` followed by the error message (error) |
 
-### Start-up (constructor)
-
-1. Build the controls (`InitializeComponent`).
-2. Collect the 16 value boxes and 16 lamps into arrays; set them `ReadOnly = true`, `TabStop = false`.
-3. Select the defaults: baud `9600`, data bits `8`, stop bits `One`, parity `None`.
-4. Set `ReadTimeout` and `WriteTimeout` to 500 ms; subscribe to `DataReceived`.
-5. `RefreshPorts()`: fill the port list.
-6. `ShowNoPack()`: all cells `N/A`, all lamps grey (section 10).
-7. `UpdateConnectionUi()`: closed state.
-
-Nothing is logged at start-up. The terminal starts empty.
-
-### Refresh (`RefreshPorts`)
-
-1. Remember the selected port name, if any.
-2. Read `SerialPort.GetPortNames()`, remove duplicates, sort **by string length first, then case-insensitively**, so `COM2` comes before `COM10`.
-3. Replace the combo box items.
-4. Re-select the remembered port if it still exists; otherwise select the first item if the list is not empty; otherwise select nothing.
-
-No log message and no dialog, even when there are no ports.
-
-### Open (`OpenPort`)
-
-1. If already open, do nothing.
-2. If no port is selected, show a **warning** dialog:
-   - title `Open port`
-   - text `Select a COM port first (press Refresh if the list is empty).`
-   - OK button, warning icon; then stop.
-3. Apply port name, baud, data bits, stop bits (`One`/`Two`) and parity (`None`/`Even`/`Odd`) from the combo boxes, open the port, then discard both the input and output buffers.
-4. If that fails (access denied, I/O error, bad argument, invalid operation), show an **error** dialog:
-   - title `Open port`
-   - text `Could not open {portName}:` + newline + the exception message
-   - OK button, error icon; then stop. The UI stays in the closed state.
-5. On success, reset the engine: clear the receive buffer, `pending = null`, `pollIndex = 0`, `nextPollAt = 0`, `packDetected = false`.
-6. Start `timer1` (50 ms), switch the UI to the open state, and log:
-   `Port {name} opened: {baud} baud, {dataBits} data bits, parity {Parity}, stop bits {StopBits}.`
-   e.g. `Port COM5 opened: 9600 baud, 8 data bits, parity None, stop bits One.`
-
-Because `nextPollAt` is 0, the first request goes out on the first tick, within 50 ms of opening.
-
-### Close (`BtnClose_Click` → `ClosePort`, then log)
-
-`ClosePort()`:
-
-1. Stop the timer; `pending = null`; `packDetected = false`.
-2. Close the port if it is open, ignoring I/O errors (the device may already be gone).
-3. Clear the receive buffer.
-4. `ShowNoPack()`.
-5. Switch the UI to the closed state.
-
-The **Close button** then logs `Port closed.`. `ClosePort` itself logs nothing, so the other callers (a failed write and closing the window) produce no `Port closed.` line.
-
-### Window closing
-
-`OnFormClosing` calls `ClosePort()`. `OnFormClosed` unsubscribes from `DataReceived` and disposes the port. In the browser, do the same on unmount or `pagehide`.
+While a dialog is shown, the rest of the page is made `inert`.
 
 ---
 
-## 6. Modbus RTU protocol
+## 5. Project structure
 
-### Request: Read Input Registers (function 0x04), always 8 bytes
+```
+Modbus-ReactApp/
+├── index.html               # Vite entry HTML (title: BMS Monitor (Modbus RTU))
+├── vite.config.ts           # React + Tailwind Vite plugins
+├── tsconfig.json            # TypeScript project references
+├── tsconfig.app.json        # Compiler options for src/
+├── tsconfig.node.json       # Compiler options for vite.config.ts
+├── package.json
+├── public/
+└── src/
+    ├── main.tsx             # React root
+    ├── App.tsx              # Window shell: tabs, dialog, monitor wiring
+    ├── index.css            # Tailwind import and theme tokens
+    ├── lib/
+    │   ├── modbus.ts        # CRC-16, request builder, RxBuffer frame splitter, hex helpers
+    │   ├── serial.ts        # Web Serial transport and port provider
+    │   ├── bmsMonitor.ts    # BmsMonitor: polling engine, frame handling, cell state, log
+    │   └── bmsMonitor.test.ts  # Vitest suite with a simulated slave
+    └── components/
+        ├── WinControls.tsx  # WinLabel, WinGroupBox, WinButton, WinComboBox, WinTextBox
+        ├── TabControl.tsx   # Tab strip and pages
+        ├── OnlineDataTab.tsx  # Port Configuration + Online Parameters
+        ├── TerminalTab.tsx  # Traffic log
+        └── MessageBox.tsx   # Warning/error dialog
+```
+
+---
+
+## 6. Architecture
+
+The app separates **logic** (plain TypeScript in `src/lib/`) from **presentation** (React components in `src/components/`).
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│ React UI                                                      │
+│  App ─ TabControl ─ OnlineDataTab (port settings, 16 cells)   │
+│                   └ TerminalTab   (log)                       │
+│      └ MessageBox                                             │
+└──────────────┬──────────────────────────────▲─────────────────┘
+               │ method calls                 │ useSyncExternalStore
+               │ (open, close, refresh, …)    │ + log subscription
+┌──────────────▼──────────────────────────────┴─────────────────┐
+│ BmsMonitor (bmsMonitor.ts)                                    │
+│  state store · 50 ms tick · request/response matching ·      │
+│  cell decoding · pack detection · log buffer                  │
+├───────────────────────────────────────────────────────────────┤
+│ modbus.ts        CRC-16, buildReadRequest, RxBuffer           │
+├───────────────────────────────────────────────────────────────┤
+│ serial.ts        PortProvider / SerialTransport (Web Serial)  │
+└───────────────────────────────────────────────────────────────┘
+```
+
+### State management
+
+`BmsMonitor` is a framework-independent store. A single instance is created at module level in `App.tsx` and read with React's `useSyncExternalStore`:
+
+```tsx
+const monitor = new BmsMonitor({ provider: new WebSerialProvider() });
+
+export default function App() {
+  const state = useSyncExternalStore(monitor.subscribe, monitor.getState);
+  // ...
+  useEffect(() => {
+    void monitor.init();                       // list allowed ports
+    const onUnload = () => monitor.dispose();  // close the port on page exit
+    window.addEventListener('pagehide', onUnload);
+    return () => window.removeEventListener('pagehide', onUnload);
+  }, []);
+}
+```
+
+`MonitorState` holds everything the UI renders:
+
+```ts
+interface MonitorState {
+  ports: string[];
+  port: string | null;
+  baud: string;
+  dataBits: string;
+  stopBits: 'One' | 'Two';
+  parity: 'None' | 'Even' | 'Odd';
+  isOpen: boolean;
+  cells: CellView[];        // { text, color } for each of 16 cells
+  lamps: string[];          // balancing lamp colour for each cell
+  dialog: DialogInfo | null;
+}
+```
+
+The terminal log is kept **outside** `MonitorState` in its own subscription, so frequent log lines don't re-render the cell view.
+
+### Dependency injection
+
+`BmsMonitor` takes its port provider, clocks and timer functions as options, which lets the tests drive it with a fake serial port and fake time:
+
+```ts
+interface MonitorOptions {
+  provider: PortProvider;
+  now?: () => number;      // monotonic ms, default performance.now()
+  clock?: () => Date;      // wall clock for log timestamps
+  setInterval?: (fn: () => void, ms: number) => unknown;
+  clearInterval?: (handle: unknown) => void;
+}
+```
+
+### Event flow
+
+1. The Web Serial read loop delivers byte chunks to `BmsMonitor.onData`.
+2. Chunks are pushed into `RxBuffer`, which returns any complete, CRC-valid frames.
+3. Each frame goes to `handleFrame`, which logs it, matches it to the pending request and, for slave 0x11, updates the cells.
+4. A 50 ms interval runs `tick()`, which handles timeouts, discards junk and sends the next request.
+
+---
+
+## 7. Components
+
+All components are function components written in TSX and styled with Tailwind utility classes. Layout uses absolute positioning with fixed pixel coordinates; the window has a minimum size of 1517 × 881 px.
+
+| Component | File | Props | Purpose |
+|---|---|---|---|
+| `App` | `App.tsx` | — | Creates the monitor, holds the selected tab, renders the tabs and dialog |
+| `TabControl` | `TabControl.tsx` | `selected`, `onSelect`, `pages: TabPageDef[]` | Tab strip with `ONLINE DATA` and `TERMINAL` pages |
+| `OnlineDataTab` | `OnlineDataTab.tsx` | `state`, `monitor` | Port Configuration group and the 16-row Online Parameters group |
+| `TerminalTab` | `TerminalTab.tsx` | `monitor`, `visible` | Subscribes to the log; monospace, no wrap, auto-scrolls to the newest line |
+| `MessageBox` | `MessageBox.tsx` | `dialog`, `onClose` | Modal warning/error dialog |
+| `WinLabel` | `WinControls.tsx` | `x`, `y`, `children` | Positioned text label |
+| `WinGroupBox` | `WinControls.tsx` | `x`, `y`, `w`, `h`, `text`, `children` | Framed group with a caption |
+| `WinButton` | `WinControls.tsx` | `x`, `y`, `w`, `h`, `disabled`, `onClick`, `children` | Push button |
+| `WinComboBox<T>` | `WinControls.tsx` | `x`, `y`, `w`, `h`, `items`, `value`, `onChange`, `disabled`, `label` | Generic, type-safe drop-down list (`label` is its accessible name) |
+| `WinTextBox` | `WinControls.tsx` | `x`, `y`, `w`, `h`, `value`, `color`, `label` | Read-only value box and balancing lamp |
+
+### ONLINE DATA layout
+
+- **Port Configuration** (left): five labelled drop-downs and the **Refresh**, **Open** and **Close** buttons.
+- **Online Parameters** (right): 16 rows at a 50 px pitch. Each row has `Cell n voltage (mV)`, a 100 × 23 value box, a 17 × 23 balancing lamp, and `Cell n Bal status`.
+
+### TERMINAL layout
+
+A `SEND & RECEIVE DATA` caption above a read-only, Consolas, non-wrapping log area that fills the tab and scrolls to the bottom on every new line.
+
+---
+
+## 8. Core library
+
+### `src/lib/modbus.ts`
+
+| Export | Description |
+|---|---|
+| `computeCRC16(data, length)` | CRC-16/Modbus over the first `length` bytes |
+| `checkModbusCRC(frame)` | `true` if the frame's last two bytes match its CRC |
+| `buildReadRequest(slave, start, count)` | Builds an 8-byte function 0x04 request with CRC |
+| `hex(bytes)` | Uppercase, space-separated hex dump, e.g. `11 04 10 00` |
+| `hexN(value, digits)` | Zero-padded uppercase hex, e.g. `hexN(4096, 4)` → `1000` |
+| `exceptionName(code)` | Human-readable Modbus exception name |
+| `RxBuffer` | Byte buffer that splits frames by expected length: `push(chunk)` returns complete frames, `drain()` empties it, `clear()` resets it |
+
+### `src/lib/serial.ts`
+
+| Export | Description |
+|---|---|
+| `SerialSettings` | `{ baudRate, dataBits, stopBits, parity }` |
+| `SerialTransport` | Interface: `open`, `close`, `write` (500 ms timeout), plus a data callback |
+| `PortHandle` | A named port that can create a `SerialTransport` |
+| `PortProvider` | Interface: `getPorts()` lists allowed ports, `requestPort()` opens the browser picker |
+| `WebSerialProvider` | `PortProvider` built on `navigator.serial` |
+
+### `src/lib/bmsMonitor.ts`
+
+| Member | Description |
+|---|---|
+| `BmsMonitor` | The application controller and state store |
+| `subscribe`, `getState` | Store API for `useSyncExternalStore` |
+| `subscribeLog` | Separate subscription for the terminal text |
+| `init()` | Lists already-allowed ports at start-up |
+| `tick()` | One 50 ms polling step (see [Polling engine](#10-polling-engine)) |
+| `log(text)` | Appends a timestamped line to the terminal |
+| `dismissDialog` | Closes the current dialog |
+| `dispose()` | Stops polling and closes the port |
+| Constants | `BMS_SLAVE_ID`, `POLL_SEQUENCE`, `RESPONSE_TIMEOUT_MS`, … (see [section 13](#13-configuration-constants)) |
+| `Colors` | Named colour values used for cells and lamps |
+| `BAUD_RATES`, `DATA_BITS`, `STOP_BITS`, `PARITIES` | Drop-down options |
+
+---
+
+## 9. Modbus RTU protocol
+
+### Request: Read Input Registers (0x04), 8 bytes
 
 | Byte | Content |
 |---:|---|
 | 0 | Slave ID |
-| 1 | Function code `0x04` (`ReadFunction`; `0x03` would be Read Holding Registers) |
+| 1 | Function code `0x04` |
 | 2–3 | Start address, big-endian |
 | 4–5 | Register count, big-endian |
-| 6 | CRC low byte |
-| 7 | CRC high byte |
+| 6–7 | CRC, low byte first |
 
-Example: `11 04 10 00 00 37 B7 8C` reads 55 (0x37) registers from 0x1000 on slave 0x11.
-
-The app only ever sends 0x04 requests. Its parser also understands 0x03, 0x06 and 0x10 replies.
+Example: `11 04 10 00 00 37 B7 8C` reads 55 registers from 0x1000 on slave 0x11.
 
 ### CRC-16/Modbus
 
-Polynomial 0xA001 (reflected 0x8005), initial value 0xFFFF, no final XOR. **The low byte is sent first.**
+Polynomial 0xA001 (reflected), initial value 0xFFFF, no final XOR, low byte sent first.
 
+```ts
+let crc = 0xffff;
+for (const b of bytes) {
+  crc ^= b;
+  for (let i = 0; i < 8; i++) crc = crc & 1 ? (crc >>> 1) ^ 0xa001 : crc >>> 1;
+}
 ```
-crc = 0xFFFF
-for each byte b:
-    crc ^= b
-    repeat 8 times:
-        crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1
-```
 
-`CheckModbusCRC(frame)`: false if the frame is shorter than 4 bytes; otherwise compute the CRC over all bytes except the last two and compare it with `frame[len-2] | frame[len-1] << 8`.
+### Reply lengths (used for frame splitting)
 
-### Expected reply lengths (used to split the byte stream)
-
-| Function code (byte 1) | Reply | Length |
+| Function code | Reply | Length |
 |---|---|---|
-| Bit 7 set (`fc & 0x80`) | Exception: id, fc, code, CRC×2 | **5** |
-| `0x03` or `0x04` | id, fc, byteCount, data[byteCount], CRC×2 | **5 + byteCount** (needs byte 2 to be known) |
-| `0x06` or `0x10` | Write echo: id, fc, addr×2, value/count×2, CRC×2 | **8** |
-| anything else | not supported | buffer marked bad |
+| Bit 7 set | Exception: id, fc, code, CRC | 5 |
+| `0x03`, `0x04` | id, fc, byteCount, data, CRC | 5 + byteCount |
+| `0x06`, `0x10` | Write echo | 8 |
+| Other | Unsupported; buffer marked bad | — |
 
-### Exception codes (`ExceptionName`)
+### Exception codes
 
 | Code | Name |
 |---|---|
@@ -334,507 +388,208 @@ for each byte b:
 | 0x08 | memory parity error |
 | 0x0A | gateway path unavailable |
 | 0x0B | gateway target failed to respond |
-| other | unknown |
 
 ### Poll sequence
 
-Sent in this order, then repeated:
-
 | # | Slave | Start | Count | Request frame |
 |--:|--:|--:|--:|---|
-| 0 | 0x11 | 0x1000 | 55 (0x37) | `11 04 10 00 00 37 B7 8C` |
-| 1 | 0x12 | 0x1000 | 16 (0x10) | `12 04 10 00 00 10 F7 A5` |
+| 0 | 0x11 | 0x1000 | 55 | `11 04 10 00 00 37 B7 8C` |
+| 1 | 0x12 | 0x1000 | 16 | `12 04 10 00 00 10 F7 A5` |
 | 2–9 | 0x13 … 0x1A | 0x1000 | 2 | e.g. `13 04 10 00 00 02 76 79` |
 
-Only slave 0x11 drives the display. The others are decoded and logged only.
+Only slave 0x11 drives the display. Replies from the other slaves are decoded and logged.
 
 ### BMS register map (slave 0x11)
 
-> **Assumption in the original code.** Check it against the BMS firmware. The constants are at the top of `Form1.cs` and `src/lib/bmsMonitor.ts`.
+> Check this map against your BMS firmware. The addresses are constants at the top of `src/lib/bmsMonitor.ts`.
 
 | Address | Contents |
 |---|---|
 | 0x1000 – 0x100F | Cell 1–16 voltage, mV (unsigned 16-bit) |
 | 0x1010 | Cell connected bitmask |
-| 0x1011 | Over-voltage (high) fault bitmask |
-| 0x1012 | Under-voltage (low) fault bitmask |
+| 0x1011 | Over-voltage fault bitmask |
+| 0x1012 | Under-voltage fault bitmask |
 | 0x1013 | Balancing enabled bitmask |
 | 0x1014 – 0x1036 | Read but not used |
 
-In each bitmask, bit *i* is cell *i + 1* (bit 0 = cell 1, bit 15 = cell 16).
+Bit *i* of each bitmask is cell *i + 1*.
 
 ---
 
-## 7. Polling engine (the timer tick)
+## 10. Polling engine
 
-`timer1` fires every **50 ms** on the UI thread while the port is open. Each tick runs these steps **in this order**:
+While the port is open, `tick()` runs every **50 ms** and performs these steps in order:
 
-```
-Timer1_Tick:
-  if port not open: return
-  now = monotonic ms
-
-  ① Pack-lost check
-     if packDetected and now − lastBmsResponseAt > PackLostTimeoutMs (12 000):
-        packDetected = false
-        ShowNoPack()
-        log "Pack lost: no valid data from slave 17 for 12 s."
-
-  ② Flush junk (under rxLock)
-     if rxBuffer not empty and now − lastRxAt ≥ RxSilenceMs (100):
-        junk   = copy of rxBuffer
-        reason = rxBadReason ?? "incomplete frame"
-        clear rxBuffer, rxBadReason = null
-     (outside the lock)
-     if junk:
-        log "Rx: {hex(junk)} [DISCARDED: {reason}]"
-        if pending:
-           log "Invalid response from slave {pending.SlaveId}."
-           pending = null
-           nextPollAt = now + PollGapMs (100)
-
-  ③ Response timeout
-     if pending:
-        if now − pending.SentAt < ResponseTimeoutMs (500): return   ← still waiting
-        log "Timeout: no response from slave {pending.SlaveId}."
-        pending = null
-        nextPollAt = now + PollGapMs
-
-  ④ Gap between transactions
-     if now < nextPollAt: return
-
-  ⑤ Send next request
-     (slave, start, count) = PollSequence[pollIndex]
-     pollIndex = (pollIndex + 1) mod 10
-     SendReadRequest(slave, start, count)
-```
-
-### `SendReadRequest`
-
-1. Return if the port is closed.
-2. Build the 8-byte frame (section 6).
-3. **Clear the receive buffer**, dropping leftovers from the previous transaction.
-4. Write the frame. If the write fails (I/O error, invalid operation, timeout, access denied):
-   log `Tx failed: {message}. Closing port.`, call `ClosePort()`, return.
-5. `pending = (slave, start, count, now)`.
-6. Log `Tx: {hex(frame)}`.
-
-The `Tx:` line is logged **after** the write succeeds.
-
-### Transaction state machine
+1. **Pack lost:** if the pack was detected and slave 0x11 has sent no usable data for 12 s, reset the cells to `N/A` and log it.
+2. **Flush junk:** if unparsed bytes have sat in the buffer for 100 ms of silence, log them as `DISCARDED` with the reason. If a request was pending, log `Invalid response` and end the transaction.
+3. **Timeout:** if a request has been pending for 500 ms, log a timeout and end the transaction. If it is still within 500 ms, stop here.
+4. **Gap:** wait until 100 ms after the last transaction ended.
+5. **Send:** clear the receive buffer, write the next request from `POLL_SEQUENCE`, record it as pending, and log `Tx:`.
 
 ```
-          ┌──────────── tick: now ≥ nextPollAt ────────────┐
+          ┌──────────── tick: gap elapsed ─────────────────┐
           │                                                ▼
      ┌─────────┐                                    ┌────────────┐
      │  IDLE   │◄─── matching reply handled ────────│  PENDING   │
-     │(pending │◄─── 500 ms timeout ────────────────│ (waiting   │
-     │ = null) │◄─── junk flushed while pending ────│  for reply)│
-     └─────────┘   (each sets nextPollAt=now+100)   └────────────┘
+     │         │◄─── 500 ms timeout ────────────────│            │
+     │         │◄─── junk flushed ──────────────────│            │
+     └─────────┘     (each waits 100 ms)            └────────────┘
 ```
 
-Timing therefore works out as:
+A reply **matches** the pending request only if its slave ID is the same and `(fc & 0x7F) === 0x04`, so an exception reply from the right slave also ends the transaction. Unmatched frames are logged but don't end it.
 
-- Reply received: next request about 100 ms after the reply is handled (rounded up to the next 50 ms tick).
-- No reply: next request about 600 ms after the previous one (500 ms timeout, then 100 ms gap, on 50 ms ticks).
-- A full cycle of 10 silent slaves takes about 6 s. Matches the capture: `Tx` lines about 620 ms apart.
+If a write fails, the app logs `Tx failed: {message}. Closing port.` and closes the port.
+
+### Frame splitting
+
+`RxBuffer` cuts frames by expected length, not by timing. Several frames in one chunk are all extracted, and a frame split across chunks waits for the rest. When the front of the buffer has an unknown function code or fails its CRC, extraction stops, and the bytes are discarded together after 100 ms of silence.
+
+Timing: about 100 ms between transactions when slaves reply, and about 600 ms per silent slave, so a cycle of ten silent slaves takes about 6 s.
 
 ---
 
-## 8. Receiving and frame splitting
+## 11. Cell display
 
-### `DataReceived` handler (serial thread)
+### Colours
 
-1. Read all `BytesToRead` bytes. If reading throws (port closed meanwhile), drop the chunk silently.
-2. Under the lock: `lastRxAt = now`, append the chunk to `rxBuffer`, run `ExtractFrames`.
-3. Post any extracted frames to the UI thread, which handles them in order with `HandleFrame`.
-
-### `ExtractFrames` (frames are cut by expected length, not by timing)
-
-```
-while rxBadReason is null and rxBuffer.length ≥ 2:
-    fc = rxBuffer[1]
-    if fc & 0x80:            length = 5
-    elif fc in (0x03, 0x04):
-        if rxBuffer.length < 3: return          # need byte count
-        length = 5 + rxBuffer[2]
-    elif fc in (0x06, 0x10): length = 8
-    else:
-        rxBadReason = "unsupported function 0x{fc:X2}"
-        return
-    if rxBuffer.length < length: return          # wait for more bytes
-    frame = rxBuffer[0 : length]
-    if not CheckModbusCRC(frame):
-        rxBadReason = "CRC FAIL"
-        return                                   # bytes stay in the buffer
-    remove frame from rxBuffer
-    emit frame
-```
-
-Key properties to keep:
-
-- Several frames in one chunk are all extracted. A frame split across chunks waits for the rest.
-- **No resynchronisation.** Once `rxBadReason` is set, nothing more is extracted and every following byte piles up in the buffer until the line has been quiet for 100 ms. The timer then logs the whole lot as **one** `DISCARDED` line (section 7 ②). The capture's long lines of `3F` bytes come from this.
-- If bytes stop arriving before a frame is complete, the timer discards them with reason `incomplete frame`.
-- `ClearRx()` (clear the buffer and reset `rxBadReason`) runs before every send, on open and on close.
-
----
-
-## 9. Frame handling
-
-`HandleFrame(frame)` runs on the UI thread for each CRC-valid frame:
-
-1. Log `Rx: {hex(frame)} [CRC OK]`.
-2. **Match against the pending request.** The frame counts as the reply only if `pending != null` **and** `frame[0] == pending.SlaveId` **and** `(fc & 0x7F) == 0x04`. Otherwise `request = null`.
-3. Decode by function code. Detail lines start with **four spaces**:
-
-| fc | Log | Other action |
+| Use | `Colors` key | Hex |
 |---|---|---|
-| bit 7 set | `    Slave {id}: exception for FC 0x{fc&0x7F:X2}, code 0x{code:X2} ({name})` | — |
-| 0x03 / 0x04 | `    Slave {id}, FC 0x{fc:X2}: R{base+0}={v0} R{base+1}={v1} …` where `base = request.Start` if matched, else **0**. Addresses and values are **decimal** (e.g. `R4096=3312`) | Registers are big-endian 16-bit, count = `byteCount / 2` (rounded down) |
-| | If matched and the count differs from the request: `    Warning: asked for {req} registers, got {n}.` | |
-| | | If matched **and** slave is 0x11: `ApplyBmsRegisters(request.Start, regs)` |
-| 0x06 | `    Slave {id}: wrote register 0x{addr:X4} = {value}` (value in decimal) | — |
-| 0x10 | `    Slave {id}: wrote {count} registers from 0x{addr:X4}` | — |
-
-4. If matched: `pending = null`, `nextPollAt = now + 100`.
-
-Slave IDs in log text are **decimal** (`slave 17`, not `0x11`). Function and exception codes are two-digit uppercase hex.
-
----
-
-## 10. Cell display logic
-
-### Colours (.NET named colours)
-
-| Use | .NET name | Hex |
-|---|---|---|
-| Cell not connected, or no pack | `LightGoldenrodYellow` | `#FAFAD2` |
+| Not connected / no pack | `LightGoldenrodYellow` | `#FAFAD2` |
 | Over-voltage fault | `Tomato` | `#FF6347` |
 | Under-voltage fault | `LightSkyBlue` | `#87CEFA` |
 | Normal | `WhiteSmoke` | `#F5F5F5` |
-| Lamp: balancing on | `LimeGreen` | `#32CD32` |
-| Lamp: off / unknown | `Gainsboro` | `#DCDCDC` |
+| Lamp: balancing | `LimeGreen` | `#32CD32` |
+| Lamp: off | `Gainsboro` | `#DCDCDC` |
 
-### `ShowNoPack()`
+### Rules for each cell
 
-All 16 value boxes: text `N/A`, background `LightGoldenrodYellow`. All 16 lamps: `Gainsboro`.
-
-Called at start-up, on close, and when the pack is lost.
-
-### `ApplyBmsRegisters(start, regs)`
-
-`Reg(addr)` returns `regs[addr − start]` if `start ≤ addr < start + regs.length`, otherwise nothing.
-
-1. The connected, high-fault, low-fault and balancing words, **and** cell 16's voltage register (0x100F), must all be inside the reply. If any is missing, log
-   `    Warning: BMS response does not cover the cell registers; display not updated.`
-   and stop. Pack detection is not updated either.
-2. If `!packDetected`, log `Pack detected on slave 17.` Then `packDetected = true`, `lastBmsResponseAt = now`.
-3. For each cell *i* = 0…15, with `bit = 1 << i`:
-
-```
-if connected & bit == 0:
-    text = "N/A";  bg = LightGoldenrodYellow;  lamp = Gainsboro
-else:
-    text = voltage[i] as decimal string
-    bg   = Tomato        if hiFault & bit
-           LightSkyBlue  elif loFault & bit
-           WhiteSmoke    otherwise
-    lamp = LimeGreen if balancing & bit else Gainsboro
+```ts
+if (!(connected & bit))      { text = 'N/A'; bg = LightGoldenrodYellow; lamp = Gainsboro; }
+else {
+  text = String(voltage);                       // raw mV
+  bg   = hiFault & bit ? Tomato
+       : loFault & bit ? LightSkyBlue
+       : WhiteSmoke;
+  lamp = balancing & bit ? LimeGreen : Gainsboro;
+}
 ```
 
-The high fault takes priority over the low fault. A disconnected cell ignores its fault and balancing bits. Voltages are shown raw: no scaling, no units in the box.
+Over-voltage takes priority over under-voltage. A disconnected cell ignores its fault and balancing bits.
 
----
+If the 0x11 reply doesn't cover registers 0x1000–0x1013, the app logs `Warning: BMS response does not cover the cell registers; display not updated.` and leaves the display alone.
 
-## 11. Pack detection
+### Pack detection
 
-| Event | Condition | Effect | Log |
-|---|---|---|---|
-| Detected | First usable 0x11 cell block while `packDetected` is false | `packDetected = true` | `Pack detected on slave 17.` |
-| Refreshed | Every usable 0x11 cell block | `lastBmsResponseAt = now` | — |
-| Lost | On a tick: `packDetected` and more than **12 000 ms** since `lastBmsResponseAt` | `packDetected = false`, `ShowNoPack()` | `Pack lost: no valid data from slave 17 for 12 s.` |
-| Reset | Open or close | `packDetected = false` (close also calls `ShowNoPack()`) | — |
+| Event | Log |
+|---|---|
+| First usable 0x11 reply | `Pack detected on slave 17.` |
+| No usable 0x11 reply for 12 s | `Pack lost: no valid data from slave 17 for 12 s.` (cells reset to `N/A`) |
 
-`PackLostTimeoutMs = 2 × PollSequence.Length × (ResponseTimeoutMs + PollGapMs) = 2 × 10 × 600 = 12 000`, i.e. two full worst-case poll cycles. The `12` in the message is `12000 / 1000` with integer division.
-
-Until the pack is first detected the cells just keep showing `N/A`. No message is logged.
+Opening or closing the port resets detection. Closing also resets the cells.
 
 ---
 
 ## 12. Terminal log
 
-### Line format
-
-```
-[HH:mm:ss.fff] {text}\r\n
-```
-
-- The timestamp is **local wall-clock time**, 24-hour, with milliseconds, e.g. `[16:05:20.036]`.
-- Hex dumps are uppercase byte pairs separated by single spaces (`BitConverter.ToString` with `-` replaced by a space), e.g. `11 04 10 00 00 37 B7 8C`.
-
-### Trimming
-
-Before appending, if the box already holds **more than 200 000 characters**, find the first newline at or after the midpoint and keep only the text after it. Roughly the older half is dropped, on a line boundary. If no newline is found, clear everything.
-
-### Complete message catalogue
+Each line is `[HH:mm:ss.fff] text`, using local time. Hex dumps are uppercase and space-separated. Once the log passes 200 000 characters, roughly the older half is dropped on a line boundary.
 
 | Message | When |
 |---|---|
-| `Port {name} opened: {baud} baud, {bits} data bits, parity {None/Even/Odd}, stop bits {One/Two}.` | Open succeeded |
+| `Port {name} opened: {baud} baud, {bits} data bits, parity {parity}, stop bits {stop}.` | Port opened |
 | `Port closed.` | Close button |
 | `Tx: {hex}` | Request written |
-| `Tx failed: {message}. Closing port.` | Write threw |
-| `Rx: {hex} [CRC OK]` | Valid frame cut from the stream |
-| `Rx: {hex} [DISCARDED: unsupported function 0xNN]` | Byte 1 of the buffer is not a known function code |
-| `Rx: {hex} [DISCARDED: CRC FAIL]` | A complete-length frame failed its CRC |
-| `Rx: {hex} [DISCARDED: incomplete frame]` | Line went quiet before the frame was complete |
-| `Invalid response from slave {id}.` | Junk was flushed while a request was pending |
-| `Timeout: no response from slave {id}.` | 500 ms passed with no matching reply |
-| `    Slave {id}, FC 0x{fc}: R{addr}={val} …` | 0x03/0x04 reply decoded |
-| `    Warning: asked for {n} registers, got {m}.` | Register count mismatch (matched replies only) |
-| `    Warning: BMS response does not cover the cell registers; display not updated.` | 0x11 reply too short for the cell block |
-| `    Slave {id}: exception for FC 0x{fc}, code 0x{cc} ({name})` | Exception reply |
+| `Tx failed: {message}. Closing port.` | Write failed |
+| `Rx: {hex} [CRC OK]` | Valid frame received |
+| `Rx: {hex} [DISCARDED: unsupported function 0xNN]` | Unknown function code |
+| `Rx: {hex} [DISCARDED: CRC FAIL]` | CRC mismatch |
+| `Rx: {hex} [DISCARDED: incomplete frame]` | Line went quiet mid-frame |
+| `Invalid response from slave {id}.` | Junk flushed while a request was pending |
+| `Timeout: no response from slave {id}.` | No reply within 500 ms |
+| `    Slave {id}, FC 0x04: R4096=3312 R4097=3314 …` | Registers decoded (decimal addresses and values) |
+| `    Warning: asked for {n} registers, got {m}.` | Register count mismatch |
+| `    Slave {id}: exception for FC 0x04, code 0x02 (illegal data address)` | Exception reply |
 | `    Slave {id}: wrote register 0x{addr} = {value}` | 0x06 echo |
 | `    Slave {id}: wrote {n} registers from 0x{addr}` | 0x10 echo |
-| `Pack detected on slave 17.` | First good BMS block |
-| `Pack lost: no valid data from slave 17 for 12 s.` | Pack silent for 12 s |
+| `Pack detected on slave 17.` / `Pack lost: …` | Pack state changes |
 
-Dialogs (not logged): `Select a COM port first (press Refresh if the list is empty).` (warning) and `Could not open {port}:\n{message}` (error), both titled `Open port`.
+Slave IDs in the log are decimal (`slave 17` = 0x11).
 
----
-
-## 13. Constants reference
-
-| C# constant | Value | Purpose |
-|---|---|---|
-| `BmsSlaveId` | `0x11` (17) | Slave whose reply drives the display |
-| `ReadFunction` | `0x04` | Read Input Registers |
-| `BmsRegBase` | `0x1000` | First register of the BMS block |
-| `CellCountMax` | `16` | Number of cells shown |
-| `RegCellVoltageBase` | `0x1000` | Cell 1 voltage |
-| `RegCellConnected` | `0x1010` | Connected bitmask |
-| `RegCellHiFault` | `0x1011` | Over-voltage bitmask |
-| `RegCellLoFault` | `0x1012` | Under-voltage bitmask |
-| `RegCellBalancing` | `0x1013` | Balancing bitmask |
-| `PollSequence` | 10 entries | See section 6 |
-| `ResponseTimeoutMs` | `500` | Reply timeout |
-| `PollGapMs` | `100` | Pause after each transaction |
-| `RxSilenceMs` | `100` | Quiet time before unparsed bytes are discarded |
-| `MaxLogChars` | `200000` | Terminal trimming threshold |
-| `PackLostTimeoutMs` | `12000` (derived) | Pack-lost timeout |
-| `timer1.Interval` | `50` | Engine tick |
-| `serialPort.ReadTimeout` / `WriteTimeout` | `500` | Serial I/O timeouts |
-
----
-
-## 14. Edge cases and quirks to reproduce
-
-These are easy to "fix" by accident. The replica should behave the same way.
-
-1. **Unmatched frames don't end the transaction.** A valid frame from the wrong slave, or with function 0x03, 0x06 or 0x10 while a 0x04 request is pending, is logged (0x03/0x04 with base address `R0…`) but leaves `pending` alone. The request still times out.
-2. **A matched exception reply ends the transaction.** `0x84` from the pending slave matches (`0x84 & 0x7F == 0x04`), so `pending` is cleared and the next poll follows after 100 ms.
-3. **Late replies.** If a reply arrives after the timeout, `pending` is already null or belongs to another slave, so the reply is logged but not applied. The buffer is also cleared before every send, so bytes received before a send are lost.
-4. **No resync after bad data** (section 8). A leading garbage byte ruins the whole burst.
-5. **A short 0x11 reply** (fewer than 20 registers from 0x1000) logs the warning and doesn't touch the display or the pack timer.
-6. **Odd byte counts.** The register count is `byteCount / 2` rounded down. The frame length still uses the full `byteCount`.
-7. **`Port closed.`** is logged only by the Close button, not when a write failure or window close closes the port.
-8. **Close discards everything**, including partial buffers, without logging them.
-9. **The first poll is immediate** after Open (on the next tick).
-10. **Refresh keeps the current selection** if that port still exists.
-11. **The settings combos are locked** while the port is open. Settings take effect only on the next Open.
-12. **The label `&`** renders as an underlined space: `SEND _RECEIVE DATA`.
-13. **The log uses wall-clock time; timeouts use the monotonic clock.**
-
----
-
-## 15. Worked examples
-
-### Healthy BMS transaction
+### Example
 
 ```
-[10:00:00.050] Port COM5 opened: 9600 baud, 8 data bits, parity None, stop bits One.
+[10:00:00.050] Port PORT1 (USB 1a86:7523) opened: 9600 baud, 8 data bits, parity None, stop bits One.
 [10:00:00.100] Tx: 11 04 10 00 00 37 B7 8C
-[10:00:00.240] Rx: 11 04 6E 0C F0 0C F2 … (115 bytes) … [CRC OK]
+[10:00:00.240] Rx: 11 04 6E 0C F0 0C F2 … [CRC OK]
 [10:00:00.240]     Slave 17, FC 0x04: R4096=3312 R4097=3314 … R4150=0
 [10:00:00.240] Pack detected on slave 17.
 [10:00:00.350] Tx: 12 04 10 00 00 10 F7 A5
+[10:00:00.850] Timeout: no response from slave 18.
 ```
 
-The reply to a 55-register read is `5 + 110 = 115` bytes (byte count `0x6E`).
+---
 
-### Small slave reply
+## 13. Configuration constants
 
-Request `13 04 10 00 00 02 76 79`, reply `13 04 04 00 01 00 02 19 84` logs:
+Defined and exported at the top of `src/lib/bmsMonitor.ts`:
 
-```
-Rx: 13 04 04 00 01 00 02 19 84 [CRC OK]
-    Slave 19, FC 0x04: R4096=1 R4097=2
-```
-
-### Exception reply
-
-Reply `11 84 02 C3 04` to the 0x11 request logs:
-
-```
-Rx: 11 84 02 C3 04 [CRC OK]
-    Slave 17: exception for FC 0x04, code 0x02 (illegal data address)
-```
-
-### Absent slave
-
-```
-[16:05:23.106] Tx: 17 04 10 00 00 02 77 FD
-[16:05:23.621] Timeout: no response from slave 23.
-[16:05:23.741] Tx: 18 04 10 00 00 02 77 02
-```
-
-### Cell decoding
-
-Connected `0x00FF` (cells 1–8), high fault `0x0004` (cell 3), low fault `0x0010` (cell 5), balancing `0x0003` (cells 1–2):
-
-| Cell | Box | Lamp |
+| Constant | Value | Purpose |
 |---|---|---|
-| 1, 2 | voltage, WhiteSmoke | LimeGreen |
-| 3 | voltage, Tomato | Gainsboro |
-| 4, 6, 7, 8 | voltage, WhiteSmoke | Gainsboro |
-| 5 | voltage, LightSkyBlue | Gainsboro |
-| 9–16 | `N/A`, LightGoldenrodYellow | Gainsboro |
+| `BMS_SLAVE_ID` | `0x11` | Slave whose reply drives the display |
+| `READ_FUNCTION` | `0x04` | Read Input Registers |
+| `BMS_REG_BASE` | `0x1000` | First register of the BMS block |
+| `CELL_COUNT_MAX` | `16` | Number of cells shown |
+| `POLL_SEQUENCE` | 10 entries | `[slaveId, start, count]` tuples (section 9) |
+| `RESPONSE_TIMEOUT_MS` | `500` | Reply timeout |
+| `POLL_GAP_MS` | `100` | Pause after each transaction |
+| `RX_SILENCE_MS` | `100` | Silence before unparsed bytes are discarded |
+| `MAX_LOG_CHARS` | `200000` | Terminal trimming threshold |
+| `TIMER_INTERVAL_MS` | `50` | Engine tick |
+| `PACK_LOST_TIMEOUT_MS` | `12000` | `2 × POLL_SEQUENCE.length × (RESPONSE_TIMEOUT_MS + POLL_GAP_MS)` |
+
+Edit these to match a different BMS layout or polling plan.
 
 ---
 
-## 16. Troubleshooting with real hardware
-
-`../sample-responses/terminal-log-2026-12-03.png` shows the app talking to the device with **parity Even** while the device used **no parity**. .NET's `SerialPort` replaces every byte that fails the parity check with `0x3F` (`?`, the default `ParityReplace`), so replies arrive full of `3F` and are discarded as `unsupported function 0x3F` or `CRC FAIL`, followed by timeouts. The fix commit ("fixed response") changed the default parity to **None** (8N1).
-
-General rules:
-
-- Mostly `3F` bytes: wrong parity (desktop app only; see section 20).
-- Only `Timeout` lines: wrong baud rate, wiring (A/B swapped), wrong slave IDs, or the device is not powered.
-- `CRC FAIL`: noise, wrong baud rate, or a bus without termination.
-- `Warning: BMS response does not cover…`: the device returned fewer registers than requested.
-
----
-
-## 17. Setup: original C# app
-
-Requirements: Windows 10/11, the [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) (or Visual Studio 2022 17.12+ with the .NET desktop workload), and a serial or USB-RS485 adapter.
-
-```powershell
-cd "..\Fixed Final Trial GUI\Final Trial GUI\WinFormsApp1"
-dotnet run --project WinFormsApp1
-```
-
-Or open `WinFormsApp1.sln` in Visual Studio and press F5.
-
----
-
-## 18. Setup: React app
-
-### Requirements
-
-- Node.js 20+
-- **Google Chrome or Microsoft Edge** on desktop. The app uses the Web Serial API, which other browsers don't support.
-- Served from `localhost` or over HTTPS. Web Serial only works in a secure context.
-
-### Commands
+## 14. Testing
 
 ```bash
-npm install
-npm run dev        # http://localhost:5173
-npm run build      # type-check, then production build in dist/
-npm run preview    # serve the production build
-npm test           # Vitest: protocol and engine tests against a simulated slave
+npm test
 ```
 
-### Dependencies
+`src/lib/bmsMonitor.test.ts` uses Vitest with a simulated serial port and fake clocks injected through `MonitorOptions`, so it runs without hardware. It covers:
 
-| Package | Role |
-|---|---|
-| `react`, `react-dom` 19 | UI |
-| `vite` 8, `@vitejs/plugin-react` | Dev server and bundler |
-| `tailwindcss` 4, `@tailwindcss/vite` | Styling |
-| `typescript` 5.9 | Types (`tsc -b` runs during the build) |
-| `@types/w3c-web-serial` | Web Serial API types |
-| `vitest` 5 | Tests |
-
-### Usage
-
-1. Press **Refresh**. The browser shows its serial-port picker: choose the USB-RS485 adapter. Ports you have already allowed are listed straight away the next time the page loads.
-2. Choose the serial settings (defaults 9600, 8, One, None).
-3. Press **Open**. Polling starts straight away.
-4. **ONLINE DATA** shows the 16 cells; **TERMINAL** shows the traffic.
-5. Press **Close** to stop polling and release the port.
+- request frames and CRCs
+- length-based frame splitting and bad-data detection
+- start-up defaults and port listing
+- the "no port selected" warning
+- polling, decoding slave 0x11 and updating the cells
+- timeouts, junk discarding and pack loss
+- exception replies
+- closing the port after a write failure
+- **Close** stopping polling and logging
 
 ---
 
-## 19. C# to React mapping
+## 15. Browser support and limitations
 
-```
-src/
-├── main.tsx                 # React root
-├── App.tsx                  # Form1 window: title, TabControl, MessageBox
-├── index.css                # Tailwind theme: WinForms fonts (Segoe UI, Consolas) and system colours
-├── lib/
-│   ├── modbus.ts            # CRC-16, request frames, RxBuffer (frame splitting), hex helpers, exception names
-│   ├── serial.ts            # Web Serial transport: open, read loop, write with 500 ms timeout, close
-│   ├── bmsMonitor.ts        # Form1 logic: constants, poll timer, frame handling, cell state, log
-│   └── bmsMonitor.test.ts   # Tests against a simulated slave
-└── components/
-    ├── WinControls.tsx      # Label, GroupBox, Button, ComboBox, TextBox with WinForms styling
-    ├── TabControl.tsx       # TabControl / TabPage
-    ├── OnlineDataTab.tsx    # Port Configuration + Online Parameters (50 px row pitch)
-    ├── TerminalTab.tsx      # SEND & RECEIVE DATA log
-    └── MessageBox.tsx       # Warning/error dialog
-```
-
-| C# (`Form1.cs` / Designer) | React |
+| Topic | Detail |
 |---|---|
-| Constants at the top of `Form1` | Exported constants at the top of `src/lib/bmsMonitor.ts` (`BMS_SLAVE_ID`, `POLL_SEQUENCE`, `RESPONSE_TIMEOUT_MS`, …, `TIMER_INTERVAL_MS`) |
-| `ComputeCRC16`, `CheckModbusCRC` | `computeCRC16`, `checkModbusCRC` in `modbus.ts` |
-| Frame building in `SendReadRequest` | `buildReadRequest` in `modbus.ts` |
-| `rxBuffer` + `ExtractFrames` + `ClearRx` | `RxBuffer` class (`push`, `drain`, `clear`) in `modbus.ts` |
-| `Hex`, `ExceptionName` | `hex`, `hexN`, `exceptionName` in `modbus.ts` |
-| `SerialPort` (open/write/`DataReceived`/close) | `SerialTransport` / `WebSerialProvider` in `serial.ts` |
-| `SerialPort.GetPortNames()` | `PortProvider.getPorts()` / `requestPort()` |
-| `Form1` state + `Timer1_Tick` + `HandleFrame` + `ApplyBmsRegisters` | `BmsMonitor` class (`tick()`, `log()`, `MonitorState`) in `bmsMonitor.ts` |
-| `MessageBox.Show` | `DialogInfo` in state → `MessageBox.tsx` |
-| `Color.*` named colours | `Colors` in `bmsMonitor.ts` |
-| `cmbBaud` etc. items | `BAUD_RATES`, `DATA_BITS`, `STOP_BITS`, `PARITIES` |
-| `Form1.Designer.cs` layout | Absolute-positioned components using the designer coordinates |
+| Browsers | Chrome and Edge on desktop. Not Firefox, Safari or mobile browsers |
+| Secure context | `localhost` or HTTPS only |
+| Port names | Browsers hide OS port names (such as `COM5`). Ports appear as `PORT1 (USB vid:pid)`, `PORT2 …` |
+| Permissions | The user must pick a port once through **Refresh**; after that it is remembered for the site |
+| Parity errors | Web Serial doesn't substitute bytes that fail the parity check, so a parity mismatch shows up as CRC failures or timeouts |
+| Timing | Uses `performance.now()` for timeouts and `Date` only for log timestamps |
 
 ---
 
-## 20. Differences forced by the browser
+## 16. Troubleshooting
 
-| Desktop app | Browser version |
+| Symptom | Likely cause |
 |---|---|
-| `SerialPort.GetPortNames()` lists every COM port | Browsers hide COM names and only show ports the user allowed. **Refresh** opens the picker; ports are named `PORT1 (USB vid:pid)` and so on |
-| `SerialPort` replaces bytes that fail the parity check with `0x3F` | Web Serial has no replacement byte, so the `3F` pattern from a parity mismatch won't appear |
-| Separate serial thread with a lock | Single event loop; a read loop feeds `RxBuffer` |
-| `Environment.TickCount64` | `performance.now()` |
-| Native Windows controls | Styled to look like them |
-
-Everything else (sequence, timeouts, frame splitting, colours, messages, layout) should be identical.
-
----
-
-## 21. Replication checklist
-
-- [ ] Window 1517×881, title `BMS Monitor (Modbus RTU)`, tabs `ONLINE DATA` and `TERMINAL`
-- [ ] Port group: labels, combos and buttons at the designer coordinates; correct items and defaults (9600 / 8 / One / None)
-- [ ] 16 cell rows at a 50 px pitch; value box 100×23, lamp 17×23, both read-only
-- [ ] Terminal: Consolas 9 pt, no wrap, vertical scrollbar, auto-scroll, `SEND _RECEIVE DATA` label
-- [ ] Refresh/Open/Close and combo enabled states follow the open/closed state
-- [ ] Open dialogs (no port selected, open failure) with the exact text
-- [ ] 50 ms tick with steps in the order: pack-lost, junk flush, timeout, gap, send
-- [ ] Poll sequence 0x11…0x1A, function 0x04, from 0x1000, counts 55 / 16 / 2
-- [ ] Buffer cleared before each send; `Tx:` logged after the write succeeds
-- [ ] Length-based splitting; no resync after `unsupported function` or `CRC FAIL`; 100 ms silence flush
-- [ ] Reply matching on slave ID **and** `fc & 0x7F == 0x04`
-- [ ] Register log in decimal with base address (or 0 if unmatched)
-- [ ] Cell colours and priority: disconnected → hi → lo → normal; lamp green when balancing
-- [ ] Pack detected / lost (12 s) messages; `ShowNoPack` on lost and close
-- [ ] Log format `[HH:mm:ss.fff] text`, uppercase hex; trimmed at 200 000 chars
-- [ ] Write failure logs `Tx failed: …. Closing port.` and closes the port
-- [ ] `npm test` passes
+| Refresh does nothing / no picker | Unsupported browser or not on `localhost`/HTTPS |
+| `Could not open …` dialog | Port in use by another program or tab, or adapter unplugged |
+| Only `Timeout` lines | Wrong baud rate, A/B wires swapped, wrong slave IDs, or device not powered |
+| `CRC FAIL` / `unsupported function` | Wrong parity or baud rate, electrical noise, or missing bus termination |
+| `Warning: BMS response does not cover …` | Device returned fewer registers than requested |
+| Cells stay `N/A` | Slave 0x11 isn't replying, or the connected bitmask (0x1010) is 0 |
